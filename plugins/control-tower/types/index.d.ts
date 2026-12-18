@@ -3,7 +3,12 @@ export type TowerState = 'working' | 'waiting' | 'done' | 'failed' | 'idle' | 'e
 /** What a waiting session wants from you. */
 export type NeedKind = 'permission' | 'question' | 'decision' | 'command' | 'action'
 
-export type TowerNeed = { kind: NeedKind; what: string }
+export type TowerNeed = {
+  kind: NeedKind
+  what: string
+  /** An open dialog holds the session: a real block, not a reading of its last answer. */
+  dialog?: true
+}
 
 export type TowerEntry = {
   id: string
@@ -29,7 +34,7 @@ declare module 'claude-code' {
       sessions: TowerEntry[]
       self: string
       now: number
-      /** Session id → the `since` of the waiting you dismissed; a new wait shows again. */
+      /** `muteKey` of a session → when you pressed its ✓; gone once you write in that session. */
       dismissed: Record<string, number>
     }
   }

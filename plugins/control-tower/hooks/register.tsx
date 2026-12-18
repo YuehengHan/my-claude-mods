@@ -8,8 +8,8 @@ const SELF = { plugin: 'control-tower', key: 'self' } as const
 const NOW = { plugin: 'control-tower', key: 'now' } as const
 const DISMISSED = { plugin: 'control-tower', key: 'dismissed' } as const
 
-/** Shared by every session, beside their own files: which waits you waved off. */
-const DISMISSED_FILE = '_dismissed.json'
+/** Beside the sessions' own files, one per session you pressed ✓ on: `{ at }`, 0 once it may speak again. */
+const MUTED_PREFIX = '_muted-'
 
 /** A session that has not written for this long has exited or crashed. */
 const GONE_AFTER_MS = 90_000
@@ -70,7 +70,7 @@ export function ageOf(s: Pick<TowerEntry, 'state' | 'since' | 'activeAt'>, now: 
 export type BannerItem = {
   id: string
   hostId?: string
-  since: number
+  muteKey: string
   repo: string
   age: string
   icon: string
@@ -78,8 +78,17 @@ export type BannerItem = {
   what: string
 }
 
-/** Whether you waved off this very wait (a later one, with a new `since`, shows again). */
-export const isDismissed = (s: TowerEntry, dismissed: Record<string, number>) => dismissed[s.id] === s.since
+/** What a ✓ is kept under: the desktop's id, which outlives a restart (the engine's own does not). */
+export const muteKey = (s: Pick<TowerEntry, 'id' | 'hostId'>) => s.hostId ?? s.id
+
+/**
+ * Whether your ✓ still covers this wait. It holds until you write in that session: peers and
+ * background tasks keep waking it to say the same thing. Only a dialog opened since then gets through.
+ */
+export function isDismissed(s: TowerEntry, dismissed: Record<string, number>): boolean {
+  const at = dismissed[muteKey(s)] ?? 0
+  return at > 0 && (s.need?.dialog !== true || s.since <= at)
+}
 
 /** The banner: only the other sessions waiting for you, and what each wants. */
 export function bannerOf(
@@ -95,7 +104,7 @@ export function bannerOf(
       return {
         id: s.id,
         hostId: s.hostId,
-        since: s.since,
+        muteKey: muteKey(s),
         repo: nameShown(s),
         age: ageOf(s, now),
         icon: look.icon,
@@ -112,40 +121,60 @@ export function parseNeed(text: string): TowerNeed | null {
   const json = /\{[\s\S]*\}/.exec(text)?.[0]
   if (!json) return null
   try {
-    const v = JSON.parse(json) as { kind?: unknown; what?: unknown }
+    const v = JSON.parse(json) as { stuck?: unknown; kind?: unknown; what?: unknown }
     if (typeof v.kind !== 'string' || !KINDS.includes(v.kind)) return null
+    // It names the work that stops without you; none named, nothing is stuck.
+    if (typeof v.stuck === 'string' && /^(无|没有|none)?$/i.test(v.stuck.trim())) return null
     return { kind: v.kind as NeedKind, what: oneLine(typeof v.what === 'string' ? v.what : '', 40) }
   } catch {
     return null
   }
 }
 
-/** Without the model: a command block it asks you to run, or a closing question. */
-export function guessNeed(answer: string): TowerNeed | null {
-  const block = /```(?:bash|sh|zsh|shell)?\n([^\n`]+)/.exec(answer)
-  if (block && /请|跑|运行|执行|输入|run\b/i.test(answer)) return { kind: 'command', what: oneLine(block[1] ?? '', 40) }
-  const tail = answer.trim().split('\n').filter(l => l.trim()).at(-1) ?? ''
-  if (/[?？]\s*$/.test(tail)) return { kind: 'question', what: oneLine(tail, 40) }
-  return null
-}
+const NEED_SYSTEM = `用户同时开着很多 AI 编程助手的会话。你读其中一个会话这一轮的最后一条回复，判断要不要打断用户、把这个会话标成"卡在你这里"。标错会很烦人：拿不准就是 none。
 
-const NEED_SYSTEM = [
-  '你判断 AI 编程助手这一轮的最后一条回复，是不是在等用户亲自做某件事才能继续。',
-  '只输出一行 JSON：{"kind":"…","what":"…"}。',
-  'kind：command = 要用户运行命令（如 /reload-plugins、npm i、git push）；',
-  'action = 要用户在电脑上操作（重启 app、登录授权、点按钮、去看效果）；',
-  'decision = 给了选项要用户选或拍板；question = 问用户问题、要信息；',
-  'none = 只是汇报结果，或只是客套的“有需要再说”。',
-  'what：不超过 20 个字，说用户要做什么；是命令就直接写命令。',
-].join('\n')
+只有同时满足这两条才标：
+1. 用户已经交代的工作现在停住了，用户不出手就没法继续；
+2. 这件事只有用户本人能做：拍板、批准、回答、运行命令、登录、动手机或电脑。
 
+下面这些一律是 none：
+- 汇报进度或结果；还在跑、在排队、等测试、等别的会话或别人
+- 主动提议多做一点，不做也不影响已交代的工作（"要我顺便查一下吗""要我通知某某吗""要我建个报警吗"）
+- 可做可不做的收尾：清理分支、有空看一眼、不急、晚点再说
+- 提醒、注意事项、以后某个时间才要做的事
+- 交付了草稿或成品，用户自己看着用就行
+- 明说不需要用户做什么
+
+先用一句话想清楚"用户不理它，什么工作会停住"，再输出一行 JSON：
+{"stuck":"停住的工作，没有就写无","kind":"decision|question|command|action|none","what":"不超过 20 个字，用户要做的事；是命令就写命令本身"}
+decision = 要用户拍板或批准；question = 要用户给信息；command = 要用户运行命令；action = 要用户动手操作。`
+
+/** Whether the answer leaves the session stuck on you. In doubt, or without the model: no. */
 async function needOf($: EngineInterface, answer: string): Promise<TowerNeed | null> {
   if (answer.trim().length < 2) return null
   const reply = answer.length > 6000 ? answer.slice(-6000) : answer
   const r = await $.model
-    .complete({ model: 'haiku', system: NEED_SYSTEM, prompt: reply, maxTokens: 120, timeoutMs: 15_000 })
+    .complete({ model: 'haiku', system: NEED_SYSTEM, prompt: reply, maxTokens: 300, timeoutMs: 15_000 })
     .catch(() => null)
-  return r !== null && r.isAnswered ? parseNeed(r.text) : guessNeed(answer)
+  return r !== null && r.isAnswered ? parseNeed(r.text) : null
+}
+
+const NOT_YOU: readonly string[] = [
+  'task-notification',
+  'scheduled-trigger',
+  'peer',
+  'peer-send-message',
+  'projects-relay',
+  'channel',
+  'coordinator',
+  'observer',
+  'observer-activity',
+  'plugin',
+]
+
+/** Whether you wrote this prompt, rather than another session, a background task or a schedule. */
+export function isYours(kind: string, text: string): boolean {
+  return !NOT_YOU.includes(kind) && !/^\s*(Another Claude session sent|<(cross-session-message|agent-message|teammate-message|task-notification)\b)/.test(text)
 }
 
 const HOST_ID = /^local_[A-Za-z0-9-]{1,64}$/
@@ -173,6 +202,8 @@ async function settle($: EngineInterface, answer: string) {
 
 let me: TowerEntry | null = null
 let dir = ''
+/** Settles once this session is on the board; a prompt may come before that. */
+let ready: Promise<unknown> = Promise.resolve()
 
 const basename = (path: string) => path.replace(/\/+$/, '').split('/').pop() || path
 
@@ -202,9 +233,12 @@ async function init($: EngineInterface) {
   me = { id: await $.session.id(), hostId, repo, task: '', prompt: '', last: '', state: 'idle', since: now, updatedAt: now }
   await $.state.set(SELF, me.id)
   await save($, {})
-  // A session reopened after a night's work: did its last answer leave you something to do?
+}
+
+/** A session reopened after a night's work: did its last answer leave you something to do? */
+async function lookBack($: EngineInterface) {
   const last = (await $.session.messages().catch(() => [])).at(-1)
-  if (last?.role === 'assistant' && last.text.trim() !== '') {
+  if (me?.state === 'idle' && last?.role === 'assistant' && last.text.trim() !== '') {
     await save($, { state: 'done', last: firstLine(last.text) })
     await settle($, last.text)
   }
@@ -258,34 +292,46 @@ async function scan($: EngineInterface) {
   const found: TowerEntry[] = []
   const files = await $.fs.list(dir).catch(() => [])
   for (const f of files) {
-    // Files untouched for a day belong to long-gone sessions: skip without reading.
-    if (!f.name.endsWith('.json') || f.name.startsWith('_') || now - f.mtimeMs > 86_400_000) continue
+    // A live session rewrites its file every beat: an older one is gone, skip it without reading.
+    if (!f.name.endsWith('.json') || f.name.startsWith('_') || now - f.mtimeMs > GONE_AFTER_MS) continue
     try {
       found.push(JSON.parse(String(await $.fs.read(`${dir}/${f.name}`))) as TowerEntry)
     } catch {
       // A file mid-write: next scan.
     }
   }
+  const names = new Set(files.map(f => f.name))
+  const muted: Record<string, number> = {}
+  for (const s of found) {
+    const key = muteKey(s)
+    if (names.has(`${MUTED_PREFIX}${key}.json`)) muted[key] = await mutedAt($, key)
+  }
+  await $.state.set(DISMISSED, muted)
   await $.state.set(SESSIONS, arrange(found, now))
   await $.state.set(NOW, now)
-  await $.state.set(DISMISSED, await readDismissed($))
 }
 
-async function readDismissed($: EngineInterface): Promise<Record<string, number>> {
+async function mutedAt($: EngineInterface, key: string): Promise<number> {
   try {
-    return JSON.parse(String(await $.fs.read(`${dir}/${DISMISSED_FILE}`))) as Record<string, number>
+    const { at } = JSON.parse(String(await $.fs.read(`${dir}/${MUTED_PREFIX}${key}.json`))) as { at?: unknown }
+    return typeof at === 'number' ? at : 0
   } catch {
-    return {}
+    return 0
   }
 }
 
-/** Waves off one session's current wait, for every session's banner. */
-async function dismiss($: EngineInterface, id: string, since: number) {
+/** ✓: keeps one session off every session's banner until you write in it. */
+async function dismiss($: EngineInterface, key: string) {
   if (dir === '') return
-  const live = new Set((await $.state.get(SESSIONS)).value?.map(s => s.id) ?? [])
-  const kept = Object.fromEntries(Object.entries(await readDismissed($)).filter(([k]) => live.has(k)))
-  await $.fs.write(`${dir}/${DISMISSED_FILE}`, JSON.stringify({ ...kept, [id]: since }))
+  await $.fs.write(`${dir}/${MUTED_PREFIX}${key}.json`, JSON.stringify({ at: await $.clock.now() }))
   await scan($)
+}
+
+/** You wrote here: what this session asks from now on is news again. */
+async function unmute($: EngineInterface) {
+  if (me === null || dir === '') return
+  const key = muteKey(me)
+  if ((await mutedAt($, key)) > 0) await $.fs.write(`${dir}/${MUTED_PREFIX}${key}.json`, JSON.stringify({ at: 0 }))
 }
 
 function safely(work: Promise<unknown>) {
@@ -295,7 +341,8 @@ function safely(work: Promise<unknown>) {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'tower', description: '🗼 Every Claude session on this machine: working, waiting for you, done' })
-    void safely(init($))
+    ready = safely(init($))
+    void ready.then(() => safely(lookBack($)))
     $.clock.every(BEAT_MS, () => void safely(save($, {})))
     $.clock.every(SCAN_MS, () => void safely(scan($)))
     return next(e)
@@ -314,16 +361,17 @@ export const register: Register = on => {
   })
 
   on('prompt.submit', ($, e, next) => {
-    void safely(save($, { state: 'working', prompt: oneLine(e.text), need: undefined }))
+    const yours = isYours(e.origin.kind, e.text)
+    void ready.then(() => safely((yours ? unmute($) : Promise.resolve()).then(() => save($, { state: 'working', prompt: oneLine(e.text), need: undefined }))))
     return next(e)
   })
 
   on('classic.Notification', async ($, e, next) => {
     const ran = await next(e)
     if (e.notification_type === 'permission_prompt') {
-      void safely(save($, { state: 'waiting', need: { kind: 'permission', what: oneLine(e.message, 40) } }))
+      void safely(save($, { state: 'waiting', need: { kind: 'permission', what: oneLine(e.message, 40), dialog: true } }))
     } else if (e.notification_type === 'elicitation_dialog') {
-      void safely(save($, { state: 'waiting', need: { kind: 'question', what: oneLine(e.message, 40) } }))
+      void safely(save($, { state: 'waiting', need: { kind: 'question', what: oneLine(e.message, 40), dialog: true } }))
     }
     return ran
   })
@@ -382,7 +430,7 @@ export const register: Register = on => {
             </Box>
             <Box flexDirection="row" gap={2} flexShrink={0}>
               <Text dimColor>{it.age}</Text>
-              <Button key={`done-${it.id}`} plain dimColor label="✓" onPress={() => dismiss($, it.id, it.since)} />
+              <Button key={`done-${it.id}`} plain dimColor label="✓" onPress={() => dismiss($, it.muteKey)} />
             </Box>
           </Box>
         ))}
